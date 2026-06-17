@@ -17,35 +17,17 @@ from aiogram.exceptions import TelegramBadRequest
 
 from config import (
     DATA_DIR, BANS_FILE, MUTES_FILE, WELCOME_FILE, RULES_FILE, UPDATES_FILE,
-    DEFAULT_ADMINS, DEFAULT_WELCOME_TEXT, DEFAULT_WELCOME_PHOTO, DEFAULT_RULES, MAPS_FILE
+    DEFAULT_ADMINS, DEFAULT_WELCOME_TEXT, DEFAULT_WELCOME_PHOTO, DEFAULT_RULES, MAPS_FILE,
+    CHANNEL_STATE_FILE
 )
 
 logger = logging.getLogger(__name__)
-
-
-# ============== Блокировки для файлов ==============
-
-# Инициализируем блокировки сразу для всех известных файлов.
-# Это устраняет потенциальную гонку при параллельной инициализации словаря.
-def _make_file_locks() -> Dict[str, asyncio.Lock]:
-    known_files = [
-        BANS_FILE, MUTES_FILE, WELCOME_FILE,
-        RULES_FILE, UPDATES_FILE, MAPS_FILE
-    ]
-    return {str(f): asyncio.Lock() for f in known_files}
 
 
 _file_locks: Dict[str, asyncio.Lock] = {}
 
 
 def _get_file_lock(filepath: Path) -> asyncio.Lock:
-    """
-    Возвращает блокировку для файла.
-    Для заранее известных файлов блокировки инициализируются при старте
-    через _init_file_locks(). Для прочих файлов блокировка создаётся здесь.
-    asyncio однопоточен, поэтому создание новой записи между await-точками
-    безопасно без дополнительной синхронизации.
-    """
     key = str(filepath)
     if key not in _file_locks:
         _file_locks[key] = asyncio.Lock()
@@ -53,22 +35,16 @@ def _get_file_lock(filepath: Path) -> asyncio.Lock:
 
 
 def _init_file_locks():
-    """
-    Вызывается один раз при старте (из init_data_files),
-    когда event loop уже запущен. Заполняет _file_locks для
-    всех известных файлов, исключая гонку при первом обращении.
-    """
+    """Инициализирует блокировки для всех известных файлов при старте."""
     known_files = [
         BANS_FILE, MUTES_FILE, WELCOME_FILE,
-        RULES_FILE, UPDATES_FILE, MAPS_FILE
+        RULES_FILE, UPDATES_FILE, MAPS_FILE, CHANNEL_STATE_FILE
     ]
     for f in known_files:
         key = str(f)
         if key not in _file_locks:
             _file_locks[key] = asyncio.Lock()
 
-
-# ============== Инициализация ==============
 
 def init_data_files():
     """Создание директории и файлов данных при первом запуске."""
@@ -100,25 +76,21 @@ def init_data_files():
             "last_check": None
         })
 
-    # Инициализируем блокировки для известных файлов.
-    # on_startup вызывается уже внутри event loop, поэтому Lock() создаётся корректно.
+        if not CHANNEL_STATE_FILE.exists():
+            _save_json_sync(CHANNEL_STATE_FILE, {
+                "enabled": False,
+                "last_post_id": 0,
+            })
+
     _init_file_locks()
 
 
-# ============== Работа с JSON ==============
-
 def _save_json_sync(filepath: Path, data: Dict[str, Any]):
-    """Синхронная запись — только для init при старте бота."""
     with open(filepath, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 def load_json(filepath: Path) -> Dict[str, Any]:
-    """
-    Синхронная читалка — используется только в init_data_files
-    и в местах, где async недоступен.
-    Для всего остального используй load_json_async.
-    """
     try:
         with open(filepath, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -146,16 +118,12 @@ async def save_json_async(filepath: Path, data: Dict[str, Any]):
             await f.write(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-# ============== Общая вспомогательная функция ответа ==============
-
 async def reply_in_topic(message: Message, text: str, **kwargs):
     """Универсальная функция ответа с HTML parse_mode."""
     from aiogram.enums import ParseMode
     kwargs.pop("parse_mode", None)
     await message.answer(text, parse_mode=ParseMode.HTML, **kwargs)
 
-
-# ============== Проверка прав ==============
 
 async def is_user_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
     if user_id in DEFAULT_ADMINS:
@@ -189,10 +157,7 @@ async def is_target_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
         return False
 
 
-# ============== Парсинг пользователя ==============
-
 async def parse_user_target(bot: Bot, message: Message, args: str) -> Optional[Tuple[int, str]]:
-    # 1. Reply
     if message.reply_to_message:
         user = message.reply_to_message.from_user
         if user:
@@ -207,16 +172,18 @@ async def parse_user_target(bot: Bot, message: Message, args: str) -> Optional[T
 
     target = parts[0]
 
-    # 2. text_mention entity — упоминание пользователя без username
     if target.startswith("@"):
         if message.entities:
             for entity in message.entities:
                 if entity.type == "text_mention" and entity.user:
                     return entity.user.id, entity.user.full_name
-        logger.debug("Получен @username без text_mention entity, резолвинг недоступен")
+        await reply_in_topic(
+            message,
+            "⚠️ Не удалось найти пользователя по @username. "
+            "Используйте ответ на сообщение или числовой ID."
+        )
         return None
 
-    # 3. Числовой user_id
     if target.lstrip("-").isdigit():
         user_id = int(target)
         try:
@@ -232,41 +199,33 @@ async def parse_user_target(bot: Bot, message: Message, args: str) -> Optional[T
 def extract_args_without_user(args: str) -> str:
     if not args:
         return ""
-
     parts = args.split(maxsplit=1)
     if len(parts) < 2:
         return ""
-
     first = parts[0]
     if first.startswith("@") or first.lstrip("-").isdigit() or "t.me/" in first:
         return parts[1]
-
     return args
 
 
-# ============== Парсинг времени ==============
-
 def parse_duration(text: str) -> Optional[int]:
     text = text.lower().strip()
-
     patterns = [
         (r"(\d+)\s*(?:час(?:а|ов)?|ч\b)", 3600),
         (r"(\d+)\s*(?:минут(?:а|ы|у)?|мин\b|м\b)", 60),
     ]
-
     total_seconds = 0
     found = False
-
     for pattern, multiplier in patterns:
         matches = re.findall(pattern, text)
         for match in matches:
             total_seconds += int(match) * multiplier
             found = True
-
     return total_seconds if found else None
 
 
-def format_duration(seconds: int) -> str:
+def format_time_delta(seconds: int) -> str:
+    """Форматирует количество секунд в читаемую строку на русском языке."""
     if seconds < 60:
         return f"{seconds} секунд"
 
@@ -282,17 +241,38 @@ def format_duration(seconds: int) -> str:
     return " ".join(parts)
 
 
+def format_duration(seconds: int) -> str:
+    """Форматирует длительность в секундах в читаемую строку."""
+    return format_time_delta(seconds)
+
+
 def format_remaining_time(end_timestamp: float) -> str:
+    """Форматирует оставшееся время до end_timestamp."""
     remaining = int(end_timestamp - datetime.now().timestamp())
     if remaining <= 0:
         return "истекло"
-    return format_duration(remaining)
+    return format_time_delta(remaining)
+
+
+def format_last_check_delta(delta_seconds: int) -> str:
+    """Форматирует прошедшее время с момента последней проверки."""
+    if delta_seconds < 60:
+        return f"{delta_seconds} секунд назад"
+    elif delta_seconds < 3600:
+        minutes = delta_seconds // 60
+        return f"{minutes} {pluralize(minutes, 'минуту', 'минуты', 'минут')} назад"
+    elif delta_seconds < 86400:
+        hours = delta_seconds // 3600
+        return f"{hours} {pluralize(hours, 'час', 'часа', 'часов')} назад"
+    else:
+        days = delta_seconds // 86400
+        return f"{days} {pluralize(days, 'день', 'дня', 'дней')} назад"
 
 
 def pluralize(n: int, form1: str, form2: str, form5: str) -> str:
+    """Возвращает нужную форму слова в зависимости от числа."""
     n = abs(n) % 100
     n1 = n % 10
-
     if 10 < n < 20:
         return form5
     if 1 < n1 < 5:
@@ -301,8 +281,6 @@ def pluralize(n: int, form1: str, form2: str, form5: str) -> str:
         return form1
     return form5
 
-
-# ============== Управление банами ==============
 
 async def add_ban(chat_id: int, user_id: int, user_name: str):
     data = await load_json_async(BANS_FILE)
@@ -328,14 +306,8 @@ async def remove_ban(chat_id: int, user_id: int):
         await save_json_async(BANS_FILE, data)
 
 
-# ============== Управление мутами ==============
-
 async def add_mute(chat_id: int, user_id: int, user_name: str, duration_seconds: int):
-    """
-    Сохраняет запись о муте пользователя.
-
-    :raises ValueError: если duration_seconds <= 0
-    """
+    """Сохраняет запись о муте пользователя."""
     if duration_seconds <= 0:
         raise ValueError(f"duration_seconds должен быть положительным, получено: {duration_seconds}")
 
@@ -369,8 +341,6 @@ async def get_all_mutes() -> Dict[str, Dict]:
     return data.get("chats", {})
 
 
-# ============== Управление приветствиями ==============
-
 async def get_welcome(chat_id: int) -> Tuple[str, str]:
     data = await load_json_async(WELCOME_FILE)
     chat_data = data.get("chats", {}).get(str(chat_id), {})
@@ -402,8 +372,6 @@ def is_valid_image_url(url: str) -> bool:
         return False
 
 
-# ============== Управление правилами ==============
-
 async def get_rules(chat_id: int) -> str:
     data = await load_json_async(RULES_FILE)
     return data.get("chats", {}).get(str(chat_id), data.get("default", DEFAULT_RULES))
@@ -414,8 +382,6 @@ async def set_rules(chat_id: int, text: str):
     data.setdefault("chats", {})[str(chat_id)] = text
     await save_json_async(RULES_FILE, data)
 
-
-# ============== Планировщик автоматического размута ==============
 
 class MuteScheduler:
     def __init__(self, bot: Bot):
@@ -451,28 +417,34 @@ class MuteScheduler:
         for chat_id, users in all_mutes.items():
             for user_id, info in list(users.items()):
                 if info.get("end_time", 0) <= now:
-                    try:
-                        await self.bot.restrict_chat_member(
-                            chat_id=int(chat_id),
-                            user_id=int(user_id),
-                            permissions=ChatPermissions(
-                                can_send_messages=True,
-                                can_send_audios=True,
-                                can_send_documents=True,
-                                can_send_photos=True,
-                                can_send_videos=True,
-                                can_send_video_notes=True,
-                                can_send_voice_notes=True,
-                                can_send_polls=True,
-                                can_send_other_messages=True,
-                                can_add_web_page_previews=True,
-                                can_change_info=False,
-                                can_invite_users=True,
-                                can_pin_messages=False,
-                                can_manage_topics=False
-                            )
-                        )
-                    except Exception as e:
-                        logger.error("Ошибка при размуте %s в чате %s: %s", user_id, chat_id, e)
-                    finally:
-                        await remove_mute(int(chat_id), int(user_id))
+                    await self._unmute_user(int(chat_id), int(user_id))
+
+    async def _unmute_user(self, chat_id: int, user_id: int):
+        """Снимает мут с пользователя и удаляет запись только при успехе."""
+        try:
+            await self.bot.restrict_chat_member(
+                chat_id=chat_id,
+                user_id=user_id,
+                permissions=ChatPermissions(
+                    can_send_messages=True,
+                    can_send_audios=True,
+                    can_send_documents=True,
+                    can_send_photos=True,
+                    can_send_videos=True,
+                    can_send_video_notes=True,
+                    can_send_voice_notes=True,
+                    can_send_polls=True,
+                    can_send_other_messages=True,
+                    can_add_web_page_previews=True,
+                    can_change_info=False,
+                    can_invite_users=True,
+                    can_pin_messages=False,
+                    can_manage_topics=False
+                )
+            )
+            await remove_mute(chat_id, user_id)
+        except TelegramBadRequest as e:
+            logger.warning("TelegramBadRequest при размуте %s в чате %s: %s", user_id, chat_id, e)
+            await remove_mute(chat_id, user_id)
+        except Exception as e:
+            logger.error("Ошибка при размуте %s в чате %s: %s", user_id, chat_id, e)
