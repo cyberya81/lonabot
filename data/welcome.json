@@ -1,0 +1,5 @@
+{
+  "chats": {},
+  "default_text": "👋 Приветик, <a href='tg://user?id={user_id}'>{user_name}</a>! \n\nТы попал в место, где делают <b>онлайн версию LonaRPG</b>.\n\nТут можно <a href='https://t.me/lonaonline/9/10'>найти друзей</a> для приключений, <a href='https://t.me/lonaonline/11/12'>открыть свою гильдию</a> или <a href='https://t.me/lonaonline/7/8'>рассказать о багах</a>.\n\nУверуй в Святого, прочитай <a href='https://t.me/lonaonline/2/87'>правила</a> и тогда мы станем хорошими друзьями!",
+  "default_photo": "https://i.postimg.cc/zGMz6s82/1774806899041-019d3abb-d708-70dc-8cbc-390f3499de44.png"
+}

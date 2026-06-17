@@ -1,0 +1,11 @@
+# Окружение и настройки IDE
+.venv/
+.idea/
+
+# Кэш Python
+__pycache__/
+
+# Логи и медиафайлы
+bot.log
+kokona.png
+avatar.jpeg
