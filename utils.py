@@ -76,11 +76,11 @@ def init_data_files():
             "last_check": None
         })
 
-        if not CHANNEL_STATE_FILE.exists():
-            _save_json_sync(CHANNEL_STATE_FILE, {
-                "enabled": False,
-                "last_post_id": 0,
-            })
+    if not CHANNEL_STATE_FILE.exists():
+        _save_json_sync(CHANNEL_STATE_FILE, {
+            "enabled": False,
+            "last_post_id": 0,
+        })
 
     _init_file_locks()
 
@@ -422,25 +422,11 @@ class MuteScheduler:
     async def _unmute_user(self, chat_id: int, user_id: int):
         """Снимает мут с пользователя и удаляет запись только при успехе."""
         try:
+            permissions = await self._get_chat_default_permissions(chat_id)
             await self.bot.restrict_chat_member(
                 chat_id=chat_id,
                 user_id=user_id,
-                permissions=ChatPermissions(
-                    can_send_messages=True,
-                    can_send_audios=True,
-                    can_send_documents=True,
-                    can_send_photos=True,
-                    can_send_videos=True,
-                    can_send_video_notes=True,
-                    can_send_voice_notes=True,
-                    can_send_polls=True,
-                    can_send_other_messages=True,
-                    can_add_web_page_previews=True,
-                    can_change_info=False,
-                    can_invite_users=True,
-                    can_pin_messages=False,
-                    can_manage_topics=False
-                )
+                permissions=permissions
             )
             await remove_mute(chat_id, user_id)
         except TelegramBadRequest as e:
@@ -448,3 +434,35 @@ class MuteScheduler:
             await remove_mute(chat_id, user_id)
         except Exception as e:
             logger.error("Ошибка при размуте %s в чате %s: %s", user_id, chat_id, e)
+
+    async def _get_chat_default_permissions(self, chat_id: int) -> ChatPermissions:
+        """
+        Возвращает реальные дефолтные права чата, чтобы при размуте
+        не выдавать пользователю прав больше, чем есть у остальных участников.
+        Если получить настройки чата не удалось — используется безопасный fallback.
+        """
+        try:
+            chat = await self.bot.get_chat(chat_id)
+            if chat.permissions:
+                return chat.permissions
+        except Exception as e:
+            logger.warning(
+                "Не удалось получить permissions чата %s, используется fallback: %s",
+                chat_id, e
+            )
+        return ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=True,
+            can_send_documents=True,
+            can_send_photos=True,
+            can_send_videos=True,
+            can_send_video_notes=True,
+            can_send_voice_notes=True,
+            can_send_polls=True,
+            can_send_other_messages=True,
+            can_add_web_page_previews=True,
+            can_change_info=False,
+            can_invite_users=True,
+            can_pin_messages=False,
+            can_manage_topics=False
+        )

@@ -2,13 +2,14 @@
 Парсинг обновлений и онлайна LonaRPG
 """
 import re
+import json
+import html
 import asyncio
 import logging
 from datetime import datetime
 from typing import Optional, Dict, Any, List
 
 import aiohttp
-from lxml import html as lxml_html
 
 from aiogram import Bot, Router, F
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
@@ -18,7 +19,7 @@ from config import (
     DEFAULT_ADMINS, UPDATES_FILE, UPDATES_CHECK_INTERVAL,
     UPDATES_CHAT_ID, UPDATES_THREAD_ID, UPDATES_URL,
     VERSION_JSON_URL, ONLINE_API_URL, LAUNCHER_URL, MAPS_FILE,
-    ONLINE_CACHE_TTL, MAPS_CACHE_TTL, MAX_LIST_ITEMS
+    NEWS_JSON_URL, ONLINE_CACHE_TTL, MAPS_CACHE_TTL
 )
 from utils import (
     load_json_async, save_json_async,
@@ -32,23 +33,6 @@ parse_router.message.filter(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP
 
 
 MAX_MESSAGE_LENGTH = 4000
-
-XPATH_PATCH_HEADER_EMOJI = """
-    //h2[
-        contains(text(), '✨')
-        and contains(text(), 'Патч LonaRPG')
-        and not(ancestor::div[contains(@class, 'updates-slider')])
-        and not(ancestor::article[contains(@class, 'update-slide')])
-    ]
-"""
-
-XPATH_PATCH_HEADER_FALLBACK = """
-    //h2[
-        contains(text(), 'Патч LonaRPG')
-        and not(ancestor::div[contains(@class, 'updates-slider')])
-        and not(ancestor::article[contains(@class, 'update-slide')])
-    ]
-"""
 
 
 class BaseCache:
@@ -239,104 +223,67 @@ class UpdateChecker:
                 "Expires": "0"
             }
             timeout = aiohttp.ClientTimeout(total=30, connect=5)
-            async with self._session.get(UPDATES_URL, headers=headers, timeout=timeout) as response:
+            async with self._session.get(NEWS_JSON_URL, headers=headers, timeout=timeout) as response:
                 if response.status != 200:
-                    logger.error("HTTP %d при получении страницы обновлений", response.status)
+                    logger.error("HTTP %d при получении news.json", response.status)
                     return ""
-                page_content = await response.text()
-            tree = lxml_html.fromstring(page_content)
-            return self._extract_patch_content(tree)
+                raw_text = await self._read_news_text(response)
+            return self._format_news_text(raw_text)
         except Exception as e:
             logger.error("Ошибка получения описания патча: %s", e)
         return ""
 
-    def _clean_text(self, text: str) -> str:
+    @staticmethod
+    async def _read_news_text(response: aiohttp.ClientResponse) -> str:
+        """
+        Достаёт текст новости из ответа news.json.
+        Эндпоинт может отдавать как обычный текст, так и JSON
+        (строку, {"text": "..."} и т.п.) — поддерживаем оба варианта.
+        """
+        raw = await response.text()
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return raw
+
+        if isinstance(data, str):
+            return data
+
+        if isinstance(data, list) and data:
+            data = data[0]
+
+        if isinstance(data, dict):
+            for key in ("text", "news", "content", "patch", "message", "body"):
+                value = data.get(key)
+                if isinstance(value, str):
+                    return value
+            for value in data.values():
+                if isinstance(value, str):
+                    return value
+
+        return raw
+
+    def _format_news_text(self, raw_text: str) -> str:
+        """
+        Форматирует текст новости для Telegram, сохраняя переносы строк
+        и абзацы как есть. Первая строка (заголовок патча) выделяется жирным.
+        """
+        if not raw_text:
+            return ""
+
+        text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not text:
             return ""
-        text = re.sub(r"\s+", " ", text)
-        return text.strip()
 
-    def _find_patch_header(self, tree):
-        """Ищет заголовок актуального патча на странице."""
-        headers = tree.xpath(XPATH_PATCH_HEADER_EMOJI)
-        if not headers:
-            headers = tree.xpath(XPATH_PATCH_HEADER_FALLBACK)
-        return headers[0] if headers else None
+        header, _, rest = text.partition("\n")
+        header = html.escape(header.strip(), quote=False)
+        rest = html.escape(rest.strip("\n"), quote=False)
 
-    def _parse_date_element(self, patch_h2):
-        """Возвращает (date_text_or_None, next_element)."""
-        date_h3 = patch_h2.getnext()
-        if date_h3 is not None and date_h3.tag == "h3" and "📅" in date_h3.text_content():
-            return self._clean_text(date_h3.text_content()), date_h3.getnext()
-        return None, patch_h2.getnext()
+        result = f"<b>{header}</b>"
+        if rest:
+            result += "\n" + rest
 
-    def _parse_body(self, start_element) -> List[str]:
-        """Парсит тело патча от start_element до разделителя."""
-        parts = []
-        current = start_element
-
-        while current is not None:
-            if current.tag == "hr":
-                break
-            if current.tag == "h2" and (
-                "🧾" in current.text_content()
-                or "прошлых версиях" in current.text_content().lower()
-            ):
-                break
-
-            if current.tag == "h3":
-                text = self._clean_text(current.text_content())
-                if text and "📅" not in text:
-                    parts.append(f"\n\n<b>{text}</b>")
-
-            elif current.tag == "p":
-                text = self._clean_text(current.text_content())
-                if text:
-                    parts.append(f"\n{text}")
-
-            elif current.tag == "ul":
-                items = current.xpath(".//li")
-                for item in items[:MAX_LIST_ITEMS]:
-                    item_text = self._clean_text(item.text_content())
-                    if item_text:
-                        parts.append(f"\n• {item_text}")
-                if len(items) > MAX_LIST_ITEMS:
-                    parts.append(f"\n<i>...и ещё {len(items) - MAX_LIST_ITEMS}</i>")
-
-            elif current.tag == "div" and "warning-box" in current.get("class", ""):
-                text = self._clean_text(current.text_content())
-                if "🔥 Итог" in text:
-                    parts.append(f"\n\n{text}")
-                    break
-
-            current = current.getnext()
-
-        return parts
-
-    def _extract_patch_content(self, tree) -> str:
-        patch_h2 = self._find_patch_header(tree)
-        if not patch_h2:
-            logger.warning("Не найден заголовок актуального патча на странице")
-            return ""
-
-        header_text = self._clean_text(patch_h2.text_content())
-        logger.info("Найден патч: %s", header_text)
-
-        content_parts = [f"<b>{header_text}</b>"]
-
-        date_text, next_element = self._parse_date_element(patch_h2)
-        if date_text:
-            content_parts.append(f"\n{date_text}")
-
-        content_parts.extend(self._parse_body(next_element))
-
-        result = "\n".join(content_parts)
-
-        if result:
-            logger.info("Спарсен патч, длина: %d символов", len(result))
-        else:
-            logger.warning("Контент патча пуст после парсинга")
-
+        logger.info("Получен текст патча, длина: %d символов", len(result))
         return result
 
     async def _check_for_updates(self):
