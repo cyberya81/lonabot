@@ -263,10 +263,19 @@ class UpdateChecker:
 
         return raw
 
+    # На сайте заголовок блока (эмодзи + короткая фраза) в JSON слеплен
+    # с описанием без пробела/переноса, например:
+    # "...на серверСистема сохранения..." — граница видна по переходу
+    # "строчная кириллица" -> "ПРописная кириллица".
+    _GLUE_BOUNDARY_RE = re.compile(r"(?<=[а-яё])(?=[А-ЯЁ])")
+
     def _format_news_text(self, raw_text: str) -> str:
         """
-        Форматирует текст новости для Telegram, сохраняя переносы строк
-        и абзацы как есть. Первая строка (заголовок патча) выделяется жирным.
+        Форматирует текст новости для Telegram, сохраняя абзацы как есть.
+        Первый блок (заголовок патча) выделяется жирным целиком.
+        В остальных блоках заголовок бывает слеплен с описанием без
+        разделителя — такие места разделяются переносом строки,
+        а заголовок блока выделяется жирным.
         """
         if not raw_text:
             return ""
@@ -275,16 +284,26 @@ class UpdateChecker:
         if not text:
             return ""
 
-        header, _, rest = text.partition("\n")
-        header = html.escape(header.strip(), quote=False)
-        rest = html.escape(rest.strip("\n"), quote=False)
+        blocks = [b.strip("\n") for b in re.split(r"\n{2,}", text) if b.strip()]
+        if not blocks:
+            return ""
 
-        result = f"<b>{header}</b>"
-        if rest:
-            result += "\n" + rest
+        formatted = [f"<b>{html.escape(blocks[0].strip(), quote=False)}</b>"]
+        formatted.extend(self._format_block(block) for block in blocks[1:])
 
+        result = "\n\n".join(formatted)
         logger.info("Получен текст патча, длина: %d символов", len(result))
         return result
+
+    def _format_block(self, block: str) -> str:
+        """Разделяет слепленные заголовок и описание внутри блока новости."""
+        match = self._GLUE_BOUNDARY_RE.search(block)
+        if not match:
+            return html.escape(block, quote=False)
+
+        title = html.escape(block[:match.start()].strip(), quote=False)
+        rest = html.escape(block[match.start():].strip(), quote=False)
+        return f"<b>{title}</b>\n{rest}"
 
     async def _check_for_updates(self):
         version_info = await self._fetch_version_info()
@@ -312,25 +331,29 @@ class UpdateChecker:
 
     def _build_notification_text(self, version: str, content: str, footer: str) -> str:
         """Собирает текст уведомления, обрезая content если не влезает."""
-        header = f"🎮 <b>Вышло обновление LonaRPG Online!</b>\n📦 <b>Версия:</b> {version}\n"
-
         if not content:
-            return header + footer
+            # Фолбэк на случай, если не удалось получить текст новости —
+            # чтобы уведомление не превратилось в пустое сообщение с одной ссылкой.
+            fallback_header = (
+                f"🎮 <b>Вышло обновление LonaRPG Online!</b>\n"
+                f"📦 <b>Версия:</b> {version}\n"
+            )
+            return fallback_header + footer
 
-        full = header + "\n" + content + footer
+        full = content + footer
         if len(full) <= MAX_MESSAGE_LENGTH:
             return full
 
-        available = MAX_MESSAGE_LENGTH - len(header) - len(footer) - len("\n") - len("\n<i>…</i>")
+        available = MAX_MESSAGE_LENGTH - len(footer) - len("\n<i>…</i>")
         if available <= 0:
-            return header + footer
+            return content[:MAX_MESSAGE_LENGTH]
 
         truncated = content[:available]
         last_newline = truncated.rfind("\n")
         if last_newline > 0:
             truncated = truncated[:last_newline]
 
-        return header + "\n" + truncated + "\n<i>…</i>" + footer
+        return truncated + "\n<i>…</i>" + footer
 
     async def _send_update_notification(self, version: str, download_url: str, content: str = ""):
         footer = f"\n\n🔗 <a href='{UPDATES_URL}'>Подробнее на сайте</a>"
