@@ -19,7 +19,8 @@ from config import (
     DEFAULT_ADMINS, UPDATES_FILE, UPDATES_CHECK_INTERVAL,
     UPDATES_CHAT_ID, UPDATES_THREAD_ID, UPDATES_URL,
     VERSION_JSON_URL, ONLINE_API_URL, LAUNCHER_URL, MAPS_FILE,
-    NEWS_JSON_URL, ONLINE_CACHE_TTL, MAPS_CACHE_TTL
+    NEWS_JSON_URL, ONLINE_CACHE_TTL, MAPS_CACHE_TTL,
+    SERVER_STATUS_URLS, SERVER_DISPLAY_NAMES, STATUS_REQUEST_TIMEOUT
 )
 from utils import (
     load_json_async, save_json_async,
@@ -94,8 +95,30 @@ class MapsCache(BaseCache):
         self._touch()
 
 
+class ServerStatusCache(BaseCache):
+    """Кэш статуса одного игрового сервера с TTL."""
+
+    def __init__(self):
+        super().__init__(ttl=ONLINE_CACHE_TTL)
+        self._data: Optional[Dict[str, Any]] = None
+
+    def _has_data(self) -> bool:
+        return self._data is not None
+
+    def get(self) -> Optional[Dict[str, Any]]:
+        return self._data
+
+    def set(self, data: Dict[str, Any]):
+        self._data = data
+        self._touch()
+
+
 _online_cache = OnlineCache()
 _maps_cache = MapsCache()
+# Свой кэш на каждый сервер — падение одного не сбрасывает данные другого
+_status_caches: Dict[str, ServerStatusCache] = {
+    key: ServerStatusCache() for key in SERVER_STATUS_URLS
+}
 
 
 async def load_maps_cache():
@@ -167,6 +190,36 @@ async def fetch_online_data(session: aiohttp.ClientSession) -> Optional[Dict[str
     except Exception as e:
         logger.error("Ошибка получения онлайна: %s", e)
     return _online_cache.get()
+
+
+async def fetch_server_status(session: aiohttp.ClientSession, key: str) -> Optional[Dict[str, Any]]:
+    """
+    Получает статус одного игрового сервера. Использует кэш при наличии
+    свежих данных. Таймаут короткий и независимый от общего клиента —
+    чтобы зависший сервер не задерживал ответ по остальным.
+    """
+    cache = _status_caches[key]
+    if cache.is_fresh():
+        return cache.get()
+    try:
+        timeout = aiohttp.ClientTimeout(total=STATUS_REQUEST_TIMEOUT)
+        async with session.get(SERVER_STATUS_URLS[key], timeout=timeout) as response:
+            if response.status == 200:
+                data = await response.json()
+                cache.set(data)
+                return data
+    except Exception as e:
+        logger.error("Ошибка получения статуса сервера '%s': %s", key, e)
+    return cache.get()
+
+
+async def fetch_all_server_statuses(session: aiohttp.ClientSession) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Параллельно опрашивает все игровые сервера."""
+    keys = list(SERVER_STATUS_URLS.keys())
+    results = await asyncio.gather(
+        *(fetch_server_status(session, key) for key in keys)
+    )
+    return dict(zip(keys, results))
 
 
 class UpdateChecker:
@@ -433,6 +486,33 @@ async def force_check_handler(message: Message, update_checker: UpdateChecker):
     await reply_in_topic(message, "🔄 Проверяю обновления...")
     result = await update_checker.force_check()
     await reply_in_topic(message, result)
+
+
+@parse_router.message(F.text.regexp(r"^(?:[!/]?)статус$", flags=re.IGNORECASE))
+async def status_handler(message: Message, http_session: aiohttp.ClientSession):
+    statuses = await fetch_all_server_statuses(http_session)
+
+    server_keys = list(SERVER_STATUS_URLS.keys())
+    if not any(data and data.get("ok") for data in statuses.values()):
+        text = "🩸 <b>LonaRPG Online</b>\n\n<b>Сервера недоступны</b>"
+        await reply_in_topic(message, text)
+        return
+
+    name_width = max(len(SERVER_DISPLAY_NAMES[key]) for key in server_keys) + 2
+    lines = []
+    for key in server_keys:
+        data = statuses.get(key)
+        name = SERVER_DISPLAY_NAMES[key]
+        if data and data.get("ok"):
+            icon = "🟢"
+            online = data.get("online", 0)
+        else:
+            icon = "🔴"
+            online = 0
+        lines.append(f"{icon} ▸ {name.ljust(name_width)}{online}")
+
+    text = "🩸 <b>LonaRPG Online</b>\n\n<pre>" + "\n".join(lines) + "</pre>"
+    await reply_in_topic(message, text)
 
 
 @parse_router.message(F.text.regexp(r"^(?:[!/]?)онлайн\??$", flags=re.IGNORECASE))

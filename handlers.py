@@ -120,6 +120,7 @@ async def commands_handler(message: Message, bot: Bot):
 • <code>баны</code> — список забаненных
 • <code>муты</code> — список замученных
 • <code>онлайн</code> — игроки в игре
+• <code>статус</code> — статус серверов
 • <code>обновы?</code> — статус уведомлений
 """
 
