@@ -12,7 +12,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.types import Message as TgMessage
-
+from ai import ai_router
 from config import BOT_TOKEN, CHANNEL_USERNAME
 from handlers import router, private_router
 from parse import parse_router, UpdateChecker
@@ -126,6 +126,7 @@ async def main():
     dp.include_router(parse_router)
     dp.include_router(tg_router)
     dp.include_router(router)
+    dp.include_router(ai_router)
 
     async def _startup(): await on_startup(ctx)
     async def _shutdown(): await on_shutdown(ctx)
