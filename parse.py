@@ -135,6 +135,8 @@ async def load_maps_cache():
 
 def get_map_name(map_id: int) -> str:
     """Возвращает название локации по map_id из кэша."""
+    if map_id > 10000:
+        return "Личный дом"
     return _maps_cache.get_location(map_id)
 
 

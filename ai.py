@@ -223,7 +223,7 @@ async def start_ai_dialog_handler(message: Message, http_session: aiohttp.Client
 
     wait = await _check_global_cooldown()
     if wait is not None:
-        await reply_in_topic(message, f"⏳ Подождите {wait} сек. перед следующим запросом к ИИ.")
+        await reply_in_topic(message, f"⏳ Подождите {wait} сек. перед следующим вопросом.")
         return
 
     await bot.send_chat_action(message.chat.id, "typing")
