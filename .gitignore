@@ -10,10 +10,13 @@ bot.log
 kokona.png
 avatar.jpeg
 
+# Секреты
+.env
+
 # Не надо мне БД менять
 data/bans.json
 data/mutes.json
 data/rules.json
 data/updates.json
 data/welcome.json
-config.py
+data/ai_memory.json

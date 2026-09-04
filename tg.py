@@ -10,7 +10,7 @@ from typing import Optional, List
 from aiogram import Bot, Router, F
 from aiogram.types import Message, MessageEntity, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 from aiogram.enums import ParseMode, ChatType
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 
 from config import (
     CHANNEL_HASHTAGS,
@@ -19,7 +19,7 @@ from config import (
     CHANNEL_STATE_FILE
 )
 from utils import (
-    load_json_async, save_json_async,
+    load_json_async, update_json_async,
     reply_in_topic, is_user_admin,
 )
 
@@ -45,15 +45,15 @@ async def get_channel_settings() -> dict:
 
 
 async def set_channel_enabled(enabled: bool):
-    data = await load_json_async(CHANNEL_STATE_FILE)
-    data["enabled"] = enabled
-    await save_json_async(CHANNEL_STATE_FILE, data)
+    def _mut(data: dict):
+        data["enabled"] = enabled
+    await update_json_async(CHANNEL_STATE_FILE, _mut)
 
 
 async def save_last_post_id(post_id: int):
-    data = await load_json_async(CHANNEL_STATE_FILE)
-    data["last_post_id"] = post_id
-    await save_json_async(CHANNEL_STATE_FILE, data)
+    def _mut(data: dict):
+        data["last_post_id"] = post_id
+    await update_json_async(CHANNEL_STATE_FILE, _mut)
 
 
 # ============== Фильтрация ==============
@@ -67,6 +67,8 @@ def has_required_hashtag(text: str) -> bool:
 
 
 def strip_hashtags(text: str) -> str:
+    for tag in CHANNEL_HASHTAGS:
+        text = re.sub(re.escape(tag), "", text, flags=re.IGNORECASE)
     text = re.sub(r'[ \t]+(\r?\n)', r'\1', text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
@@ -156,6 +158,17 @@ def make_source_keyboard(url: str) -> InlineKeyboardMarkup:
 
 # ============== Отправка ==============
 
+async def _tg_call(func, *args, **kwargs):
+    """Повторяет вызов Bot API при FloodWait."""
+    for _ in range(4):
+        try:
+            return await func(*args, **kwargs)
+        except TelegramRetryAfter as e:
+            logger.warning("FloodWait %ss, жду", e.retry_after)
+            await asyncio.sleep(e.retry_after + 0.3)
+    return await func(*args, **kwargs)
+
+
 async def send_post(
     bot: Bot,
     photo_file_ids: Optional[List[str]],
@@ -199,14 +212,16 @@ async def send_post(
     # ── Одно фото ───────────────────────────────────────────────────────────
     if not multi_photo:
         if fits_caption:
-            await bot.send_photo(
+            await _tg_call(
+                bot.send_photo,
                 photo=photo_file_ids[0],
                 caption=text,
                 reply_markup=keyboard,
                 **common_kwargs,
             )
         else:
-            await bot.send_photo(
+            await _tg_call(
+                bot.send_photo,
                 photo=photo_file_ids[0],
                 **common_kwargs,
             )
@@ -223,14 +238,16 @@ async def send_post(
             caption=text,
             parse_mode=ParseMode.HTML,
         ))
-        await bot.send_media_group(
+        await _tg_call(
+            bot.send_media_group,
             media=media,
             chat_id=CHANNEL_TARGET_CHAT_ID,
             message_thread_id=CHANNEL_TARGET_THREAD_ID,
         )
         if keyboard:
             await asyncio.sleep(0.3)
-            await bot.send_message(
+            await _tg_call(
+                bot.send_message,
                 text="🔗 Источник",
                 reply_markup=keyboard,
                 **common_kwargs,
@@ -238,7 +255,8 @@ async def send_post(
     else:
         # Сначала фото без текста, потом текст чанками с кнопкой
         media = [InputMediaPhoto(media=fid) for fid in photo_file_ids]
-        await bot.send_media_group(
+        await _tg_call(
+            bot.send_media_group,
             media=media,
             chat_id=CHANNEL_TARGET_CHAT_ID,
             message_thread_id=CHANNEL_TARGET_THREAD_ID,
@@ -260,7 +278,8 @@ async def _send_text_chunks(
     for i, chunk in enumerate(chunks):
         if i > 0:
             await asyncio.sleep(0.3)
-        await bot.send_message(
+        await _tg_call(
+            bot.send_message,
             text=chunk,
             reply_markup=keyboard if i == len(chunks) - 1 else None,
             **common_kwargs,
@@ -272,15 +291,27 @@ async def _send_text_chunks(
 class ChannelWatcher:
     def __init__(self, bot: Bot):
         self.bot = bot
-
-        # media_group_id -> {
-        #   "photos": [file_id, ...],
-        #   "text": str | None,
-        #   "source_url": str | None,
-        #   "message_id": int,       # message_id первого апдейта группы
-        #   "task": asyncio.Task,
-        # }
         self._media_groups: dict = {}
+        self._pending_posts: dict = {}
+        self._tasks: set = set()
+
+    def _track(self, task: asyncio.Task) -> asyncio.Task:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def stop(self):
+        for group in list(self._media_groups.values()):
+            task = group.get("task")
+            if task and not task.done():
+                task.cancel()
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._media_groups.clear()
+        self._pending_posts.clear()
 
     async def handle_post(self, message: Message):
         """Точка входа для каждого channel_post апдейта."""
@@ -356,9 +387,9 @@ class ChannelWatcher:
         existing = group.get("task")
         if existing and not existing.done():
             existing.cancel()
-        group["task"] = asyncio.create_task(
+        group["task"] = self._track(asyncio.create_task(
             self._flush_media_group(group_id)
-        )
+        ))
 
     async def _flush_media_group(self, group_id: str):
         """Ждём паузу, затем отправляем собранную group."""
@@ -371,7 +402,7 @@ class ChannelWatcher:
         # ── Случай 1: догоняющая media group к pending-посту ────────────────
         pending_id = group.get("pending_post_id")
         if pending_id is not None:
-            post_data = _pending_posts.pop(pending_id, None)
+            post_data = self._pending_posts.pop(pending_id, None)
             if post_data is None:
                 # Pending уже был отправлен по таймауту — ничего не делаем
                 logger.debug(
@@ -392,12 +423,11 @@ class ChannelWatcher:
                     post_data["source_url"],
                 )
                 logger.info("Пост %d опубликован с догоняющей media group", pending_id)
-            except TelegramBadRequest as e:
+                await save_last_post_id(group["message_id"])
+            except (TelegramBadRequest, TelegramRetryAfter) as e:
                 logger.error(
                     "Ошибка при публикации поста %d с media group: %s", pending_id, e
                 )
-            finally:
-                await save_last_post_id(group["message_id"])
             return
 
         # ── Случай 2: самостоятельный пост (должен иметь хэштег) ────────────
@@ -417,10 +447,9 @@ class ChannelWatcher:
                 group["text"] or "",
                 group["source_url"],
             )
-        except TelegramBadRequest as e:
-            logger.error("Ошибка при публикации media group %s: %s", group_id, e)
-        finally:
             await save_last_post_id(group["message_id"])
+        except (TelegramBadRequest, TelegramRetryAfter) as e:
+            logger.error("Ошибка при публикации media group %s: %s", group_id, e)
 
     # ── Одиночные сообщения ─────────────────────────────────────────────────
 
@@ -456,12 +485,12 @@ class ChannelWatcher:
             )
             self._add_pending(message.message_id, formatted_text, source_url)
             await save_last_post_id(message.message_id)
-            asyncio.create_task(self._timeout_pending(message.message_id))
+            self._track(asyncio.create_task(self._timeout_pending(message.message_id)))
 
     # ── Pending (текст без фото) ─────────────────────────────────────────────
 
     def _add_pending(self, msg_id: int, text: str, source_url: Optional[str]):
-        _pending_posts[msg_id] = {
+        self._pending_posts[msg_id] = {
             "text": text,
             "source_url": source_url,
             "timestamp": asyncio.get_event_loop().time(),
@@ -473,7 +502,7 @@ class ChannelWatcher:
         now = asyncio.get_event_loop().time()
         best_id = None
         best_time = None
-        for msg_id, data in _pending_posts.items():
+        for msg_id, data in self._pending_posts.items():
             age = now - data["timestamp"]
             if age < PHOTO_WAIT_TIMEOUT * 3:
                 if best_time is None or data["timestamp"] > best_time:
@@ -491,7 +520,7 @@ class ChannelWatcher:
             )
             return
 
-        post_data = _pending_posts.pop(best_id)
+        post_data = self._pending_posts.pop(best_id)
         photo_file_id = message.photo[-1].file_id
 
         logger.info(
@@ -504,10 +533,10 @@ class ChannelWatcher:
         """Отправляет пост без фото если за PHOTO_WAIT_TIMEOUT секунд фото не пришло."""
         await asyncio.sleep(PHOTO_WAIT_TIMEOUT)
 
-        if post_id not in _pending_posts:
+        if post_id not in self._pending_posts:
             return  # Уже отправлен с фото
 
-        post_data = _pending_posts.pop(post_id)
+        post_data = self._pending_posts.pop(post_id)
         logger.info("Таймаут для поста %d — отправляем без фото", post_id)
 
         try:
@@ -517,7 +546,7 @@ class ChannelWatcher:
                 post_data["text"],
                 post_data["source_url"],
             )
-        except TelegramBadRequest as e:
+        except (TelegramBadRequest, TelegramRetryAfter) as e:
             logger.error("Ошибка при публикации поста %d: %s", post_id, e)
 
     # ── Публикация ───────────────────────────────────────────────────────────
@@ -532,14 +561,9 @@ class ChannelWatcher:
         try:
             await send_post(self.bot, photo_file_ids, text, source_url)
             logger.info("Пост %d опубликован", message_id)
-        except TelegramBadRequest as e:
-            logger.error("Ошибка при публикации поста %d: %s", message_id, e)
-        finally:
             await save_last_post_id(message_id)
-
-
-# Хранилище ожидающих постов (текст без фото)
-_pending_posts: dict = {}
+        except (TelegramBadRequest, TelegramRetryAfter) as e:
+            logger.error("Ошибка при публикации поста %d: %s", message_id, e)
 
 
 # ============== Хэндлеры управления ==============

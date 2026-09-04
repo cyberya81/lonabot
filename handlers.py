@@ -1,9 +1,10 @@
 """
 Хэндлеры команд бота
 """
+import html
 import re
 import logging
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 from aiogram import Bot, Router, F
 from aiogram.types import Message, ChatMemberUpdated, ChatPermissions
@@ -20,7 +21,7 @@ from utils import (
     add_mute, remove_mute, get_mute_list,
     get_welcome, set_welcome_text, set_welcome_photo, is_valid_image_url,
     get_rules, set_rules,
-    reply_in_topic
+    reply_in_topic, html_user_mention, format_welcome, get_chat_default_permissions,
 )
 
 logger = logging.getLogger(__name__)
@@ -71,7 +72,9 @@ async def ban_handler(message: Message, bot: Bot):
         await add_ban(message.chat.id, user_id, user_name)
         await reply_in_topic(
             message,
-            MESSAGES["ban_success"].format(user_id=user_id, user_name=user_name)
+            MESSAGES["ban_success"].format(
+                user_id=user_id, user_name=html.escape(user_name)
+            )
         )
     except TelegramBadRequest as e:
         if "user not found" in str(e).lower():
@@ -104,7 +107,7 @@ async def ban_list_handler(message: Message, bot: Bot):
             except Exception:
                 pass
 
-        text += f"• <a href='tg://user?id={user_id}'>{user_name}</a>{date_str}\n"
+        text += f"• {html_user_mention(user_id, user_name)}{date_str}\n"
 
     await reply_in_topic(message, text)
 
@@ -122,19 +125,23 @@ async def commands_handler(message: Message, bot: Bot):
 • <code>онлайн</code> — игроки в игре
 • <code>статус</code> — статус серверов
 • <code>обновы?</code> — статус уведомлений
+• <code>!персонажи</code> — персонажи для отыгрыша
+• <code>!ии ключ сообщение</code> — начать диалог
+• <code>!забыть</code> — сбросить память персонажа
 """
 
     admin_commands = """
 🛡️ <b>Модерация:</b>
-• <code>бан</code> — заблокировать пользователя
-• <code>разбан</code> — разблокировать пользователя
-• <code>мут @user 30 минут</code> — замутить
-• <code>размут @user</code> — размутить
+• <code>бан</code> — заблокировать (ответом или ID)
+• <code>разбан</code> — разблокировать
+• <code>мут 30 минут</code> — замутить (ответом на сообщение)
+• <code>размут</code> — размутить
 
 ⚙️ <b>Настройки:</b>
 • <code>!приветствие</code> — изменить приветствие
 • <code>!приветствие фото URL</code> — изменить фото
 • <code>!правила</code> — изменить правила
+• <code>+канал</code> / <code>-канал</code> / <code>канал</code> — пересылка канала
 
 🔔 <b>Обновления:</b>
 • <code>+обновы</code> — включить уведомления
@@ -188,6 +195,7 @@ async def mute_handler(message: Message, bot: Bot):
         return
 
     try:
+        until = datetime.now(timezone.utc) + timedelta(seconds=duration_seconds)
         await bot.restrict_chat_member(
             chat_id=message.chat.id,
             user_id=user_id,
@@ -202,7 +210,8 @@ async def mute_handler(message: Message, bot: Bot):
                 can_send_polls=False,
                 can_send_other_messages=False,
                 can_add_web_page_previews=False
-            )
+            ),
+            until_date=until,
         )
 
         await add_mute(message.chat.id, user_id, user_name, duration_seconds)
@@ -212,7 +221,7 @@ async def mute_handler(message: Message, bot: Bot):
             message,
             MESSAGES["mute_success"].format(
                 user_id=user_id,
-                user_name=user_name,
+                user_name=html.escape(user_name),
                 duration=duration_formatted
             )
         )
@@ -229,7 +238,7 @@ async def mute_handler(message: Message, bot: Bot):
 async def mute_list_handler(message: Message, bot: Bot):
     mute_list = await get_mute_list(message.chat.id)
 
-    now = datetime.now().timestamp()
+    now = datetime.now(timezone.utc).timestamp()
     active_mutes = {
         uid: info for uid, info in mute_list.items()
         if info.get("end_time", 0) > now
@@ -245,7 +254,7 @@ async def mute_list_handler(message: Message, bot: Bot):
         user_name = info.get("name", "Неизвестный")
         end_time = info.get("end_time", 0)
         remaining = format_remaining_time(end_time)
-        text += f"• <a href='tg://user?id={user_id}'>{user_name}</a> — осталось: {remaining}\n"
+        text += f"• {html_user_mention(user_id, user_name)} — осталось: {remaining}\n"
 
     await reply_in_topic(message, text)
 
@@ -272,27 +281,18 @@ async def unmute_handler(message: Message, bot: Bot):
     user_id, user_name = target
 
     try:
+        permissions = await get_chat_default_permissions(bot, message.chat.id)
         await bot.restrict_chat_member(
             chat_id=message.chat.id,
             user_id=user_id,
-            permissions=ChatPermissions(
-                can_send_messages=True,
-                can_send_audios=True,
-                can_send_documents=True,
-                can_send_photos=True,
-                can_send_videos=True,
-                can_send_video_notes=True,
-                can_send_voice_notes=True,
-                can_send_polls=True,
-                can_send_other_messages=True,
-                can_add_web_page_previews=True,
-                can_invite_users=True
-            )
+            permissions=permissions
         )
         await remove_mute(message.chat.id, user_id)
         await reply_in_topic(
             message,
-            MESSAGES["unmute_success"].format(user_id=user_id, user_name=user_name)
+            MESSAGES["unmute_success"].format(
+                user_id=user_id, user_name=html.escape(user_name)
+            )
         )
     except TelegramBadRequest as e:
         if "user not found" in str(e).lower():
@@ -327,7 +327,9 @@ async def unban_handler(message: Message, bot: Bot):
         await remove_ban(message.chat.id, user_id)
         await reply_in_topic(
             message,
-            MESSAGES["unban_success"].format(user_id=user_id, user_name=user_name)
+            MESSAGES["unban_success"].format(
+                user_id=user_id, user_name=html.escape(user_name)
+            )
         )
     except TelegramBadRequest as e:
         if "user not found" in str(e).lower():
@@ -347,12 +349,13 @@ async def welcome_handler(event: ChatMemberUpdated, bot: Bot):
 
     welcome_text, welcome_photo = await get_welcome(event.chat.id)
 
-    formatted_text = welcome_text.format(
+    formatted_text = format_welcome(
+        welcome_text,
         user_id=user.id,
         user_name=user.full_name,
         first_name=user.first_name or "",
         last_name=user.last_name or "",
-        username=user.username or ""
+        username=user.username or "",
     )
 
     try:
@@ -437,4 +440,4 @@ private_router = Router()
 
 @private_router.message(F.chat.type == ChatType.PRIVATE)
 async def ignore_private_messages(message: Message):
-    pass
+    await message.answer(MESSAGES["only_group"])

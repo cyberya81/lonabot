@@ -13,7 +13,7 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.types import Message as TgMessage
 from ai import ai_router
-from config import BOT_TOKEN, CHANNEL_USERNAME
+from config import BOT_TOKEN, CHANNEL_USERNAME, LLM_API_KEY, LLM_MODEL
 from handlers import router, private_router
 from parse import parse_router, UpdateChecker
 from tg import tg_router, ChannelWatcher
@@ -75,6 +75,9 @@ async def on_shutdown(ctx: AppContext):
     logger.info("Остановка фоновой очистки rate limiter...")
     await ctx.rate_limiter.stop()
 
+    logger.info("Остановка пересылки канала...")
+    await ctx.channel_watcher.stop()
+
     logger.info("Закрытие общей HTTP-сессии...")
     if not ctx.http_session.closed:
         await ctx.http_session.close()
@@ -84,8 +87,13 @@ async def on_shutdown(ctx: AppContext):
 
 async def main():
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
-        logger.error("Токен бота не установлен!")
+        logger.error("Токен бота не установлен! Задайте BOT_TOKEN в .env")
         sys.exit(1)
+
+    if not LLM_API_KEY:
+        logger.warning("LLM_API_KEY не задан — модуль !ии работать не будет")
+    else:
+        logger.info("Нейросеть: %s", LLM_MODEL)
 
     bot = Bot(
         token=BOT_TOKEN,
@@ -106,7 +114,7 @@ async def main():
     ctx = AppContext(
         bot=bot,
         mute_scheduler=MuteScheduler(bot),
-        update_checker=UpdateChecker(bot),
+        update_checker=UpdateChecker(bot, http_session),
         rate_limiter=rate_limiter,
         http_session=http_session,
         channel_watcher=channel_watcher,

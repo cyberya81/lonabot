@@ -6,7 +6,7 @@ import json
 import html
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
 import aiohttp
@@ -23,7 +23,7 @@ from config import (
     SERVER_STATUS_URLS, SERVER_DISPLAY_NAMES, STATUS_REQUEST_TIMEOUT
 )
 from utils import (
-    load_json_async, save_json_async,
+    load_json_async, update_json_async,
     is_user_admin, pluralize, reply_in_topic
 )
 
@@ -145,16 +145,16 @@ async def get_updates_settings() -> Dict[str, Any]:
 
 
 async def set_updates_enabled(enabled: bool):
-    data = await load_json_async(UPDATES_FILE)
-    data["enabled"] = enabled
-    await save_json_async(UPDATES_FILE, data)
+    def _mut(data: Dict[str, Any]):
+        data["enabled"] = enabled
+    await update_json_async(UPDATES_FILE, _mut)
 
 
 async def save_last_version(version: str):
-    data = await load_json_async(UPDATES_FILE)
-    data["last_version"] = version
-    data["last_check"] = datetime.now().isoformat()
-    await save_json_async(UPDATES_FILE, data)
+    def _mut(data: Dict[str, Any]):
+        data["last_version"] = version
+        data["last_check"] = datetime.now(timezone.utc).isoformat()
+    await update_json_async(UPDATES_FILE, _mut)
 
 
 def format_last_check(last_check_str: Optional[str]) -> str:
@@ -162,7 +162,9 @@ def format_last_check(last_check_str: Optional[str]) -> str:
         return "никогда"
     try:
         dt = datetime.fromisoformat(last_check_str.replace("Z", "+00:00"))
-        now = datetime.now()
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
         delta_seconds = int((now - dt).total_seconds())
         if delta_seconds < 60:
             return f"{delta_seconds} секунд назад"
@@ -225,16 +227,13 @@ async def fetch_all_server_statuses(session: aiohttp.ClientSession) -> Dict[str,
 
 
 class UpdateChecker:
-    def __init__(self, bot: Bot):
+    def __init__(self, bot: Bot, session: aiohttp.ClientSession):
         self.bot = bot
         self._running = False
         self._task: Optional[asyncio.Task] = None
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session = session
 
     async def start(self):
-        self._session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=10, connect=5)
-        )
         self._running = True
         self._task = asyncio.create_task(self._check_updates_loop())
 
@@ -246,9 +245,6 @@ class UpdateChecker:
                 await self._task
             except asyncio.CancelledError:
                 pass
-        if self._session and not self._session.closed:
-            await self._session.close()
-            self._session = None
 
     async def _check_updates_loop(self):
         while self._running:
@@ -391,7 +387,7 @@ class UpdateChecker:
             # чтобы уведомление не превратилось в пустое сообщение с одной ссылкой.
             fallback_header = (
                 f"🎮 <b>Вышло обновление LonaRPG Online!</b>\n"
-                f"📦 <b>Версия:</b> {version}\n"
+                f"📦 <b>Версия:</b> {html.escape(str(version))}\n"
             )
             return fallback_header + footer
 
@@ -541,9 +537,9 @@ async def online_handler(message: Message, http_session: aiohttp.ClientSession):
     ]
 
     for player in players:
-        nick = player.get("nick", "???")
+        nick = html.escape(str(player.get("nick", "???")))
         map_id = player.get("map_id")
-        location = get_map_name(map_id) if map_id is not None else " "
+        location = html.escape(get_map_name(map_id) if map_id is not None else " ")
         lines.append(f"• {nick}")
         lines.append(f"<code>{location}</code>")
 
