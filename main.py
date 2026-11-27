@@ -9,7 +9,7 @@ from logging.handlers import RotatingFileHandler
 
 import aiohttp
 from aiogram import Bot, Dispatcher
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.types import Message as TgMessage
 from ai import ai_router
@@ -62,6 +62,26 @@ async def on_startup(ctx: AppContext):
     ctx.rate_limiter.start()
 
     bot_info = await ctx.bot.get_me()
+    try:
+        membership = await ctx.bot.get_chat_member(CHANNEL_USERNAME, bot_info.id)
+        if membership.status not in {
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.CREATOR,
+        }:
+            logger.error(
+                "Бот не является администратором канала %s и не будет получать channel_post. "
+                "Добавьте @%s в администраторы канала.",
+                CHANNEL_USERNAME, bot_info.username,
+            )
+        else:
+            logger.info("Проверка канала %s: бот является администратором", CHANNEL_USERNAME)
+    except Exception as e:
+        logger.error(
+            "Не удалось проверить доступ к каналу %s: %s. "
+            "Для получения channel_post добавьте @%s в администраторы канала.",
+            CHANNEL_USERNAME, e, bot_info.username,
+        )
+
     logger.info("Бот @%s успешно запущен!", bot_info.username)
 
 
@@ -127,8 +147,19 @@ async def main():
 
     @dp.channel_post()
     async def on_channel_post(message: TgMessage):
-        if message.chat.username == CHANNEL_USERNAME.lstrip("@"):
-            await ctx.channel_watcher.handle_post(message)
+        expected_username = CHANNEL_USERNAME.lstrip("@").casefold()
+        actual_username = (message.chat.username or "").casefold()
+        logger.info(
+            "Получен channel_post: chat_id=%s, username=@%s, message_id=%s",
+            message.chat.id, message.chat.username or "—", message.message_id,
+        )
+        if actual_username != expected_username:
+            logger.info(
+                "Пропуск channel_post %s: канал @%s не совпадает с @%s",
+                message.message_id, message.chat.username or "—", CHANNEL_USERNAME,
+            )
+            return
+        await ctx.channel_watcher.handle_post(message)
 
     dp.include_router(private_router)
     dp.include_router(parse_router)
@@ -144,7 +175,9 @@ async def main():
 
     try:
         logger.info("Запуск бота")
-        await bot.delete_webhook(drop_pending_updates=True)
+        # Не сбрасываем накопившиеся channel_post при перезапуске: polling
+        # должен обработать сообщения, которые Telegram ещё хранит в очереди.
+        await bot.delete_webhook(drop_pending_updates=False)
         allowed = dp.resolve_used_update_types()
         if "channel_post" not in allowed:
             allowed.append("channel_post")

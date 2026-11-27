@@ -5,6 +5,7 @@ import re
 import json
 import html
 import asyncio
+import time
 import logging
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
@@ -95,30 +96,11 @@ class MapsCache(BaseCache):
         self._touch()
 
 
-class ServerStatusCache(BaseCache):
-    """Кэш статуса одного игрового сервера с TTL."""
-
-    def __init__(self):
-        super().__init__(ttl=ONLINE_CACHE_TTL)
-        self._data: Optional[Dict[str, Any]] = None
-
-    def _has_data(self) -> bool:
-        return self._data is not None
-
-    def get(self) -> Optional[Dict[str, Any]]:
-        return self._data
-
-    def set(self, data: Dict[str, Any]):
-        self._data = data
-        self._touch()
-
-
 _online_cache = OnlineCache()
 _maps_cache = MapsCache()
-# Свой кэш на каждый сервер — падение одного не сбрасывает данные другого
-_status_caches: Dict[str, ServerStatusCache] = {
-    key: ServerStatusCache() for key in SERVER_STATUS_URLS
-}
+# Одновременные команды «онлайн» разделяют один исходящий запрос, но не
+# продлевают кэш и не смешивают результаты разных проверок «статуса».
+_online_fetch_lock = asyncio.Lock()
 
 
 async def load_maps_cache():
@@ -185,36 +167,60 @@ async def fetch_online_data(session: aiohttp.ClientSession) -> Optional[Dict[str
     """Получает данные онлайна. Использует кэш при наличии свежих данных."""
     if _online_cache.is_fresh():
         return _online_cache.get()
-    try:
-        async with session.get(ONLINE_API_URL) as response:
-            if response.status == 200:
+
+    async with _online_fetch_lock:
+        # Пока ожидали другой запрос, он мог уже обновить кэш.
+        if _online_cache.is_fresh():
+            return _online_cache.get()
+        try:
+            async with session.get(
+                ONLINE_API_URL,
+                headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+                params={"_": str(time.time_ns())},
+            ) as response:
+                if response.status != 200:
+                    logger.warning("HTTP %d при получении онлайна", response.status)
+                    return None
                 data = await response.json()
+                if not isinstance(data, dict) or not data.get("ok"):
+                    logger.warning("API онлайна вернул некорректный статус")
+                    return None
                 _online_cache.set(data)
                 return data
-    except Exception as e:
-        logger.error("Ошибка получения онлайна: %s", e)
-    return _online_cache.get()
+        except Exception as e:
+            logger.error("Ошибка получения онлайна: %s", e)
+            return None
 
 
 async def fetch_server_status(session: aiohttp.ClientSession, key: str) -> Optional[Dict[str, Any]]:
     """
-    Получает статус одного игрового сервера. Использует кэш при наличии
-    свежих данных. Таймаут короткий и независимый от общего клиента —
-    чтобы зависший сервер не задерживал ответ по остальным.
+    Получает свежий статус одного игрового сервера без кэша. Таймаут короткий
+    и независимый от общего клиента — чтобы зависший сервер не задерживал
+    ответ по остальным. Ошибка никогда не заменяется старым успешным ответом.
     """
-    cache = _status_caches[key]
-    if cache.is_fresh():
-        return cache.get()
     try:
         timeout = aiohttp.ClientTimeout(total=STATUS_REQUEST_TIMEOUT)
-        async with session.get(SERVER_STATUS_URLS[key], timeout=timeout) as response:
-            if response.status == 200:
-                data = await response.json()
-                cache.set(data)
-                return data
+        async with session.get(
+            SERVER_STATUS_URLS[key],
+            timeout=timeout,
+            headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+            params={"_": str(time.time_ns())},
+        ) as response:
+            if response.status != 200:
+                logger.warning("Сервер '%s' вернул HTTP %d", key, response.status)
+                return None
+            data = await response.json()
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                logger.warning("Сервер '%s' вернул некорректный статус", key)
+                return None
+            online = data.get("online")
+            if not isinstance(online, int) or isinstance(online, bool) or online < 0:
+                logger.warning("Сервер '%s' вернул некорректный онлайн: %r", key, online)
+                return None
+            return data
     except Exception as e:
         logger.error("Ошибка получения статуса сервера '%s': %s", key, e)
-    return cache.get()
+    return None
 
 
 async def fetch_all_server_statuses(session: aiohttp.ClientSession) -> Dict[str, Optional[Dict[str, Any]]]:
@@ -320,6 +326,74 @@ class UpdateChecker:
     # "строчная кириллица" -> "ПРописная кириллица".
     _GLUE_BOUNDARY_RE = re.compile(r"(?<=[а-яё])(?=[А-ЯЁ])")
 
+    @staticmethod
+    def _format_inline_markdown(text: str) -> str:
+        """Экранирует текст и заменяет только парный **жирный** Markdown."""
+        parts = re.split(r"(\*\*[^*\n]+?\*\*)", text)
+        result = []
+        for part in parts:
+            if part.startswith("**") and part.endswith("**"):
+                result.append(f"<b>{html.escape(part[2:-2], quote=False)}</b>")
+            else:
+                result.append(html.escape(part, quote=False))
+        return "".join(result)
+
+    def _markdown_to_telegram_html(self, text: str) -> str:
+        """Преобразует ограниченный Markdown новости в безопасный Telegram HTML."""
+        lines = []
+        for line in text.split("\n"):
+            heading = re.match(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", line)
+            if heading:
+                # Внутренний ** здесь уже избыточен: весь заголовок жирный.
+                title = re.sub(r"\*\*", "", heading.group(1))
+                lines.append(f"<b>{html.escape(title, quote=False)}</b>")
+                continue
+
+            bullet = re.match(r"^(\s*)[-*+]\s+(.+)$", line)
+            if bullet:
+                lines.append(f"{bullet.group(1)}• {self._format_inline_markdown(bullet.group(2))}")
+                continue
+
+            lines.append(self._format_inline_markdown(line))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _visible_html_length(text: str) -> int:
+        """Длина текста после разбора Telegram HTML (достаточна для нашего набора тегов)."""
+        without_tags = re.sub(r"<[^>]+>", "", text)
+        return len(html.unescape(without_tags))
+
+    @staticmethod
+    def _truncate_html(text: str, limit: int) -> str:
+        """Обрезает HTML по видимому тексту, всегда закрывая открытые <b>/<i>."""
+        if limit <= 0:
+            return ""
+
+        result: List[str] = []
+        open_tags: List[str] = []
+        visible = 0
+        tokens = re.findall(
+            r"</?(?:b|i)>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);|.", text, re.DOTALL
+        )
+        for token in tokens:
+            if token in ("<b>", "<i>"):
+                result.append(token)
+                open_tags.append(token[1])
+                continue
+            if token in ("</b>", "</i>"):
+                tag = token[2]
+                if open_tags and open_tags[-1] == tag:
+                    result.append(token)
+                    open_tags.pop()
+                continue
+            if visible >= limit:
+                break
+            result.append(token)
+            visible += 1
+
+        result.extend(f"</{tag}>" for tag in reversed(open_tags))
+        return "".join(result)
+
     def _format_news_text(self, raw_text: str) -> str:
         """
         Форматирует текст новости для Telegram, сохраняя абзацы как есть.
@@ -339,7 +413,14 @@ class UpdateChecker:
         if not blocks:
             return ""
 
-        formatted = [f"<b>{html.escape(blocks[0].strip(), quote=False)}</b>"]
+        first_block = blocks[0].strip()
+        if re.match(r"^\s{0,3}#{1,6}\s+", first_block):
+            formatted = [self._markdown_to_telegram_html(first_block)]
+        else:
+            # Исторически первый блок — заголовок патча, поэтому оставляем его жирным.
+            # Внешний тег также избавляет от буквальных ** в этом заголовке.
+            plain_title = re.sub(r"\*\*", "", first_block)
+            formatted = [f"<b>{html.escape(plain_title, quote=False)}</b>"]
         formatted.extend(self._format_block(block) for block in blocks[1:])
 
         result = "\n\n".join(formatted)
@@ -350,10 +431,13 @@ class UpdateChecker:
         """Разделяет слепленные заголовок и описание внутри блока новости."""
         match = self._GLUE_BOUNDARY_RE.search(block)
         if not match:
-            return html.escape(block, quote=False)
+            return self._markdown_to_telegram_html(block)
 
-        title = html.escape(block[:match.start()].strip(), quote=False)
-        rest = html.escape(block[match.start():].strip(), quote=False)
+        # Заголовок блока и так выделен внешним <b>; не вкладываем теги.
+        title = html.escape(
+            re.sub(r"\*\*", "", block[:match.start()].strip()), quote=False
+        )
+        rest = self._markdown_to_telegram_html(block[match.start():].strip())
         return f"<b>{title}</b>\n{rest}"
 
     async def _check_for_updates(self):
@@ -392,19 +476,20 @@ class UpdateChecker:
             return fallback_header + footer
 
         full = content + footer
-        if len(full) <= MAX_MESSAGE_LENGTH:
+        if self._visible_html_length(full) <= MAX_MESSAGE_LENGTH:
             return full
 
-        available = MAX_MESSAGE_LENGTH - len(footer) - len("\n<i>…</i>")
+        ellipsis = "\n<i>…</i>"
+        available = (
+            MAX_MESSAGE_LENGTH
+            - self._visible_html_length(footer)
+            - self._visible_html_length(ellipsis)
+        )
         if available <= 0:
-            return content[:MAX_MESSAGE_LENGTH]
+            return footer
 
-        truncated = content[:available]
-        last_newline = truncated.rfind("\n")
-        if last_newline > 0:
-            truncated = truncated[:last_newline]
-
-        return truncated + "\n<i>…</i>" + footer
+        truncated = self._truncate_html(content, available).rstrip()
+        return truncated + ellipsis + footer
 
     async def _send_update_notification(self, version: str, download_url: str, content: str = ""):
         footer = f"\n\n🔗 <a href='{UPDATES_URL}'>Подробнее на сайте</a>"

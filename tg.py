@@ -10,7 +10,7 @@ from typing import Optional, List
 from aiogram import Bot, Router, F
 from aiogram.types import Message, MessageEntity, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 from aiogram.enums import ParseMode, ChatType
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramRetryAfter
 
 from config import (
     CHANNEL_HASHTAGS,
@@ -52,7 +52,9 @@ async def set_channel_enabled(enabled: bool):
 
 async def save_last_post_id(post_id: int):
     def _mut(data: dict):
-        data["last_post_id"] = post_id
+        # Апдейты с фото могут прийти после текста с большим message_id.
+        # Не понижаем watermark, иначе старые посты могут отправиться повторно.
+        data["last_post_id"] = max(int(data.get("last_post_id", 0)), post_id)
     await update_json_async(CHANNEL_STATE_FILE, _mut)
 
 
@@ -317,10 +319,15 @@ class ChannelWatcher:
         """Точка входа для каждого channel_post апдейта."""
         settings = await get_channel_settings()
         if not settings.get("enabled", False):
+            logger.info("Пропуск поста %d: пересылка канала выключена", message.message_id)
             return
 
         last_post_id = settings.get("last_post_id", 0)
         if message.message_id <= last_post_id:
+            logger.info(
+                "Пропуск поста %d: уже обработан (last_post_id=%d)",
+                message.message_id, last_post_id,
+            )
             return
 
         # Любое сообщение с media_group_id обрабатываем через буфер
@@ -415,24 +422,20 @@ class ChannelWatcher:
                 "Прикрепляем догоняющую media group %s (%d фото) к посту %d",
                 group_id, len(group["photos"]), pending_id
             )
-            try:
-                await send_post(
-                    self.bot,
-                    group["photos"] or None,
-                    post_data["text"],
-                    post_data["source_url"],
-                )
+            if await self._publish(
+                group["message_id"],
+                group["photos"] or None,
+                post_data["text"],
+                post_data["source_url"],
+            ):
                 logger.info("Пост %d опубликован с догоняющей media group", pending_id)
-                await save_last_post_id(group["message_id"])
-            except (TelegramBadRequest, TelegramRetryAfter) as e:
-                logger.error(
-                    "Ошибка при публикации поста %d с media group: %s", pending_id, e
-                )
             return
 
         # ── Случай 2: самостоятельный пост (должен иметь хэштег) ────────────
         if not group["has_hashtag"]:
-            logger.debug("Media group %s — нет хэштегов и нет pending, пропускаем", group_id)
+            logger.info(
+                "Пропуск media group %s: отсутствует разрешённый хэштег", group_id
+            )
             await save_last_post_id(group["message_id"])
             return
 
@@ -440,16 +443,12 @@ class ChannelWatcher:
             "Отправляем media group %s (%d фото), пост %d",
             group_id, len(group["photos"]), group["message_id"]
         )
-        try:
-            await send_post(
-                self.bot,
-                group["photos"] or None,
-                group["text"] or "",
-                group["source_url"],
-            )
-            await save_last_post_id(group["message_id"])
-        except (TelegramBadRequest, TelegramRetryAfter) as e:
-            logger.error("Ошибка при публикации media group %s: %s", group_id, e)
+        await self._publish(
+            group["message_id"],
+            group["photos"] or None,
+            group["text"] or "",
+            group["source_url"],
+        )
 
     # ── Одиночные сообщения ─────────────────────────────────────────────────
 
@@ -464,6 +463,10 @@ class ChannelWatcher:
 
         # Нет хэштегов — пропускаем
         if not has_required_hashtag(raw_text):
+            logger.info(
+                "Пропуск поста %d: отсутствует разрешённый хэштег",
+                message.message_id,
+            )
             await save_last_post_id(message.message_id)
             return
 
@@ -484,7 +487,6 @@ class ChannelWatcher:
                 message.message_id, len(formatted_text)
             )
             self._add_pending(message.message_id, formatted_text, source_url)
-            await save_last_post_id(message.message_id)
             self._track(asyncio.create_task(self._timeout_pending(message.message_id)))
 
     # ── Pending (текст без фото) ─────────────────────────────────────────────
@@ -514,8 +516,9 @@ class ChannelWatcher:
         """Прикрепляет одиночное фото к ожидающему посту."""
         best_id = self._find_best_pending()
         if best_id is None:
-            logger.debug(
-                "Фото сообщение %d проигнорировано (нет ожидающих постов)",
+            logger.info(
+                "Пропуск фото-поста %d: отсутствует разрешённый хэштег "
+                "и нет ожидающего текста",
                 message.message_id
             )
             return
@@ -527,7 +530,12 @@ class ChannelWatcher:
             "Прикрепляем фото %d к посту %d",
             message.message_id, best_id
         )
-        await self._publish(best_id, [photo_file_id], post_data["text"], post_data["source_url"])
+        await self._publish(
+            message.message_id,
+            [photo_file_id],
+            post_data["text"],
+            post_data["source_url"],
+        )
 
     async def _timeout_pending(self, post_id: int):
         """Отправляет пост без фото если за PHOTO_WAIT_TIMEOUT секунд фото не пришло."""
@@ -539,15 +547,10 @@ class ChannelWatcher:
         post_data = self._pending_posts.pop(post_id)
         logger.info("Таймаут для поста %d — отправляем без фото", post_id)
 
-        try:
-            await send_post(
-                self.bot,
-                None,
-                post_data["text"],
-                post_data["source_url"],
-            )
-        except (TelegramBadRequest, TelegramRetryAfter) as e:
-            logger.error("Ошибка при публикации поста %d: %s", post_id, e)
+        if await self._publish(
+            post_id, None, post_data["text"], post_data["source_url"]
+        ):
+            logger.info("Пост %d опубликован без фото", post_id)
 
     # ── Публикация ───────────────────────────────────────────────────────────
 
@@ -557,13 +560,22 @@ class ChannelWatcher:
         photo_file_ids: Optional[List[str]],
         text: str,
         source_url: Optional[str],
-    ):
-        try:
-            await send_post(self.bot, photo_file_ids, text, source_url)
-            logger.info("Пост %d опубликован", message_id)
-            await save_last_post_id(message_id)
-        except (TelegramBadRequest, TelegramRetryAfter) as e:
-            logger.error("Ошибка при публикации поста %d: %s", message_id, e)
+    ) -> bool:
+        """Публикует и сохраняет watermark только после подтверждённого успеха."""
+        for attempt in range(1, 4):
+            try:
+                await send_post(self.bot, photo_file_ids, text, source_url)
+                logger.info("Пост %d опубликован", message_id)
+                await save_last_post_id(message_id)
+                return True
+            except Exception as e:
+                logger.error(
+                    "Ошибка отправки поста %d (попытка %d/3): %s",
+                    message_id, attempt, e,
+                )
+                if attempt < 3:
+                    await asyncio.sleep(attempt)
+        return False
 
 
 # ============== Хэндлеры управления ==============

@@ -50,7 +50,8 @@ UPDATES_CHAT_ID = -1003790930801
 UPDATES_THREAD_ID = 53
 
 CHANNEL_USERNAME = "@abvgd12345ad"
-CHANNEL_HASHTAGS = ["#fanart@lonarpg", "#news@lonarpg"]
+# Поддерживаем как теги, привязанные к каналу, так и обычный #news.
+CHANNEL_HASHTAGS = ["#fanart@lonarpg", "#news@lonarpg", "#news"]
 CHANNEL_TARGET_CHAT_ID = -1003790930801
 CHANNEL_TARGET_THREAD_ID = 11230
 
@@ -77,7 +78,9 @@ STATUS_REQUEST_TIMEOUT = 5
 # ID администраторов по умолчанию
 DEFAULT_ADMINS = [7209807539, 8560098255]
 
-ONLINE_CACHE_TTL = 20
+# Команда «онлайн» обновляется достаточно часто, но общий короткий кэш
+# защищает API от нескольких одинаковых команд, отправленных одновременно.
+ONLINE_CACHE_TTL = 5
 MAPS_CACHE_TTL = 3600
 
 AI_GLOBAL_COOLDOWN = 5
@@ -91,7 +94,7 @@ DEFAULT_WELCOME_TEXT = """👋 Приветик, <a href='tg://user?id={user_id}
 
 Ты попал в место, где делают <b>онлайн версию LonaRPG</b>.
 
-Тут можно <a href='https://t.me/lonaonline/9/10'>найти друзей</a> для приключений, <a href='https://t.me/lonaonline/11/12'>открыть свою гильдию</a> или <a href='https://t.me/lonaonline/7/8'>рассказать о багах</a>.
+Тут можно найти друзей для приключений, <a href='https://t.me/lonaonline/11/12'>открыть свою гильдию</a> или <a href='https://t.me/lonaonline/5550/5553'>рассказать о багах</a>.
 
 Уверуй в Святого, прочитай <a href='https://t.me/lonaonline/2/87'>правила</a> и тогда мы станем хорошими друзьями!"""
 

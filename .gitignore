@@ -7,8 +7,6 @@ __pycache__/
 
 # Логи и медиафайлы
 bot.log
-kokona.png
-avatar.jpeg
 
 # Секреты
 .env
